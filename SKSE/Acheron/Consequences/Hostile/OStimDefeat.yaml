@@ -1,0 +1,19 @@
+Version: 2
+
+Name: OStim Defeat
+Description: Defeated by hostile humans leads to an OStim scene, then a short passive recovery period
+Quest: 0x5901|OStimDefeat.esp
+
+Priority: 0
+Cooldown: 0
+Teleport: false
+InCombat: false
+Hidden: false
+
+Requirements:
+  - OStim.esp
+
+Conditions:
+  Assailant:
+    RaceType:
+      - Human
