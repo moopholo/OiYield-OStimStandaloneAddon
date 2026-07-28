@@ -1,0 +1,46 @@
+name: CI
+
+# Runs the same validation the release uses, but on branches and pull requests, so a
+# problem surfaces before it reaches main. The built archive is attached to the run as
+# a workflow artifact, which means any PR can be downloaded and tested in-game.
+
+on:
+  pull_request:
+  push:
+    branches-ignore: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate and package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      # The Creation Kit's Papyrus compiler cannot run here, so instead of rebuilding
+      # the .pex we verify the committed ones really were built from the current .psc.
+      - name: Validate release payload
+        run: uv run --with pyyaml python tools/validate_release.py
+
+      - name: Build archive
+        run: uv run python tools/package.py "ci-${GITHUB_SHA::7}"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: OiYield-ci-${{ github.sha }}
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
