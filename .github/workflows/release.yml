@@ -1,0 +1,205 @@
+name: Release
+
+# Cuts a semver release whenever shipped content lands on main, and attaches the
+# MO2-installable archive to it.
+#
+# Version comes from Conventional Commits since the last tag:
+#   feat!: / BREAKING CHANGE  -> major      feat:  -> minor      anything else -> patch
+# Put [skip release] in a commit message to land a change without cutting a release.
+#
+# The path filter below is the release trigger: only changes to files that actually
+# ship can produce a release, so editing docs/ or tools/ never bumps the version.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'OStimDefeat.esp'
+      - 'Scripts/**'
+      - 'SKSE/**'
+      - 'Source/**'
+      - 'README.md'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'How to bump the version'
+        type: choice
+        options: [auto, patch, minor, major]
+        default: auto
+      version:
+        description: 'Exact version (overrides bump), e.g. 1.4.0'
+        type: string
+      dry_run:
+        description: 'Validate and build, but do not tag or publish'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# Never let two releases race for the same tag.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Validate, package and publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # need full history + tags to compute the version
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Work out the next version
+        id: version
+        env:
+          INPUT_BUMP: ${{ inputs.bump || 'auto' }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          last_tag="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --merged HEAD --sort=-v:refname | head -n1 || true)"
+
+          if [ -n "$last_tag" ] && [ "$(git rev-list -n1 "$last_tag")" = "$(git rev-parse HEAD)" ]; then
+            echo "HEAD is already released as $last_tag - nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "$last_tag" ]; then
+            echo "No semver tag found; this is the first release."
+            messages="$(git log --format='%B')"
+            current="0.0.0"
+          else
+            echo "Last release: $last_tag"
+            messages="$(git log "${last_tag}..HEAD" --format='%B')"
+            current="${last_tag#v}"
+          fi
+
+          # Only the head commit is checked, matching [skip ci] convention - an old
+          # commit deep in the range must not suppress everything landed after it.
+          if grep -qiF '[skip release]' <<<"$(git log -1 --format='%B')"; then
+            echo "Head commit says [skip release] - skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -n "$INPUT_VERSION" ]; then
+            next="${INPUT_VERSION#v}"
+            echo "Version pinned by workflow input: $next"
+          else
+            bump="$INPUT_BUMP"
+            if [ "$bump" = "auto" ]; then
+              # Conventional Commits: `feat!:` or a BREAKING CHANGE footer means major.
+              if grep -qE '^[a-zA-Z]+(\([^)]*\))?!:' <<<"$messages" \
+                 || grep -qiE '^[[:space:]]*BREAKING[ -]CHANGE' <<<"$messages"; then
+                bump=major
+              elif grep -qiE '^feat(\([^)]*\))?:' <<<"$messages"; then
+                bump=minor
+              else
+                bump=patch
+              fi
+            fi
+            echo "Bump: $bump"
+
+            if [ -z "$last_tag" ]; then
+              # First ever release. Start at 1.0.0 rather than 0.0.1 - the mod is already
+              # public. To start from some other number, run this workflow manually with
+              # the `version` input, or push a baseline tag once (e.g. `git tag v2.3.0`).
+              next="1.0.0"
+            else
+              IFS=. read -r major minor patch <<<"$current"
+              case "$bump" in
+                major) next="$((major + 1)).0.0" ;;
+                minor) next="${major}.$((minor + 1)).0" ;;
+                patch) next="${major}.${minor}.$((patch + 1))" ;;
+              esac
+            fi
+          fi
+
+          if git rev-parse -q --verify "refs/tags/v${next}" >/dev/null; then
+            echo "::error::Tag v${next} already exists."
+            exit 1
+          fi
+
+          echo "Next version: $next"
+          {
+            echo "skip=false"
+            echo "version=$next"
+            echo "tag=v$next"
+            echo "previous_tag=$last_tag"
+          } >> "$GITHUB_OUTPUT"
+
+      # The gate: fails the release if a .pex was not rebuilt after its .psc changed,
+      # or if the ESP / consequence YAML / scripts disagree about the quest FormID.
+      - name: Validate release payload
+        if: steps.version.outputs.skip != 'true'
+        run: uv run --with pyyaml python tools/validate_release.py
+
+      - name: Build archive
+        if: steps.version.outputs.skip != 'true'
+        run: uv run python tools/package.py "${{ steps.version.outputs.version }}"
+
+      - name: Upload archive to the workflow run
+        if: steps.version.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: OiYield-${{ steps.version.outputs.version }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+      - name: Tag and publish
+        if: steps.version.outputs.skip != 'true' && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PREV: ${{ steps.version.outputs.previous_tag }}
+        run: |
+          set -euo pipefail
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "OiYield $VERSION"
+          git push origin "$TAG"
+
+          cat > notes.md <<'EOF'
+          ### Install
+
+          Download `OiYield-VERSION_PLACEHOLDER.zip` below and install it with Mod Organizer 2 or
+          Vortex like any other mod, then enable **OStimDefeat.esp**.
+
+          Then open **Acheron's** MCM, go to the bottom tab, and give the **"OStim Defeat"**
+          consequence a weight so Acheron can pick it when you are defeated.
+
+          Requires Acheron, OStim Standalone 7.3.1+, SkyUI, SKSE64 and Address Library.
+          See the README for the recommended OStim MCM settings.
+          EOF
+          sed -i "s/VERSION_PLACEHOLDER/${VERSION}/" notes.md
+
+          notes_args=(--notes-file notes.md --generate-notes)
+          if [ -n "$PREV" ]; then
+            notes_args+=(--notes-start-tag "$PREV")
+          fi
+
+          gh release create "$TAG" \
+            "dist/OiYield-${VERSION}.zip" \
+            --title "OiYield $VERSION" \
+            "${notes_args[@]}"
+
+      - name: Summary
+        if: always()
+        run: |
+          if [ "${{ steps.version.outputs.skip }}" = "true" ]; then
+            echo "No release cut for this push." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### OiYield ${{ steps.version.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
+            echo "Dry run: \`${{ inputs.dry_run || false }}\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
